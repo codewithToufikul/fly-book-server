@@ -10,6 +10,8 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1094.0",
+    "@aws-sdk/s3-request-presigner": "^3.1094.0",
     "@google/generative-ai": "^0.24.1",
     "@huggingface/inference": "^4.13.14",
     "@stream-io/node-sdk": "^0.7.42",

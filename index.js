@@ -22,6 +22,30 @@ const dns = require("dns");
 const fs = require("fs");
 const path = require("path");
 const cron = require("node-cron");
+const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
+const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+
+// Twilio Configuration
+let twilioClient;
+try {
+  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
+    twilioClient = require("twilio")(
+      process.env.TWILIO_ACCOUNT_SID,
+      process.env.TWILIO_AUTH_TOKEN
+    );
+  }
+} catch (e) {
+  console.error("Failed to initialize Twilio client:", e);
+}
+
+// AWS S3 Configuration
+const s3Client = new S3Client({
+  credentials: {
+    accessKeyId: process.env.AWS_ACCESS_KEY_ID || "dummy_key",
+    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || "dummy_secret",
+  },
+  region: process.env.AWS_REGION || "us-east-1",
+});
 
 // Ensure public/pdfs directory exists
 const publicDir = path.join(__dirname, "public");
@@ -378,6 +402,29 @@ const uploadBufferToCloudinary = (buffer, fileName) => {
   });
 };
 
+// Helper function to upload buffer to S3
+const uploadBufferToS3 = async (buffer, fileName, contentType = "application/pdf") => {
+  const bucketName = process.env.AWS_S3_BUCKET_NAME;
+  if (!bucketName) {
+    throw new Error("AWS_S3_BUCKET_NAME is not configured");
+  }
+  const key = `certificates/${Date.now()}_${fileName}`;
+  await s3Client.send(
+    new PutObjectCommand({
+      Bucket: bucketName,
+      Key: key,
+      Body: buffer,
+      ContentType: contentType,
+    })
+  );
+  const region = process.env.AWS_REGION || "us-east-1";
+  return {
+    secure_url: `https://${bucketName}.s3.${region}.amazonaws.com/${key}`,
+    public_id: key,
+  };
+};
+
+
 const storage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: async (req, file) => {
@@ -648,6 +695,48 @@ app.delete("/posts/:postId", verifyTokenEarly, async (req, res) => {
     return res
       .status(500)
       .json({ success: false, message: "Internal server error" });
+  }
+});
+
+// Generate pre-signed URL for direct S3 upload
+app.post("/upload/presigned-url", async (req, res) => {
+  try {
+    const { fileName, fileType, folder } = req.body;
+    if (!fileName || !fileType) {
+      return res.status(400).json({ success: false, message: "Missing fileName or fileType" });
+    }
+
+    const bucketName = process.env.AWS_S3_BUCKET_NAME;
+    if (!bucketName) {
+      return res.status(500).json({ success: false, message: "S3 Bucket Name is not configured on the server" });
+    }
+
+    // Sanitize and prefix key
+    const folderPrefix = folder ? `${folder}/` : "";
+    const uniqueFileName = `${Date.now()}_${fileName.replace(/\s+/g, "_")}`;
+    const key = `${folderPrefix}${uniqueFileName}`;
+
+    // Create PutObjectCommand
+    const command = new PutObjectCommand({
+      Bucket: bucketName,
+      Key: key,
+      ContentType: fileType,
+    });
+
+    // Generate signed URL (expires in 15 minutes)
+    const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 900 });
+    const region = process.env.AWS_REGION || "us-east-1";
+    const publicUrl = `https://${bucketName}.s3.${region}.amazonaws.com/${key}`;
+
+    return res.status(200).json({
+      success: true,
+      uploadUrl,
+      publicUrl,
+      key,
+    });
+  } catch (error) {
+    console.error("Error generating pre-signed S3 URL:", error);
+    return res.status(500).json({ success: false, message: "Failed to generate pre-signed URL" });
   }
 });
 
@@ -3517,9 +3606,9 @@ app.post(
       await done;
       const pdfBuffer = Buffer.concat(chunks);
 
-      // Upload to Cloudinary
-      const fileName = `cert_${req.user._id}_${courseId}_${Date.now()}`;
-      const upload = await uploadBufferToCloudinary(pdfBuffer, fileName);
+      // Upload to S3
+      const fileName = `cert_${req.user._id}_${courseId}_${Date.now()}.pdf`;
+      const upload = await uploadBufferToS3(pdfBuffer, fileName, "application/pdf");
       const certificateUrl = upload.secure_url;
 
       // Save record with URL and details
@@ -4217,16 +4306,200 @@ app.post("/users/verify-otp", async (req, res) => {
   }
 });
 
+// MimSMS Send SMS OTP
+app.post("/api/otp/send-sms", async (req, res) => {
+  try {
+    const { phone } = req.body;
+    if (!phone) {
+      return res.status(400).json({ success: false, message: "Phone number is required" });
+    }
+
+    const username = process.env.MIMSMS_USERNAME;
+    const apiKey = process.env.MIMSMS_API_KEY;
+    const senderName = process.env.MIMSMS_SENDER_NAME;
+
+    if (!username || !apiKey || !senderName) {
+      return res.status(500).json({ success: false, message: "MimSMS is not configured on the server" });
+    }
+
+    // Format phone number for MimSMS (must be e.g. 8801709264924, without '+')
+    let formattedPhone = phone.trim().replace(/^\+/, "");
+    if (!formattedPhone.startsWith("880")) {
+      if (formattedPhone.startsWith("01")) {
+        formattedPhone = "88" + formattedPhone;
+      }
+    }
+
+    // Generate 6-digit random OTP
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes expiration
+
+    // Save to MongoDB collection
+    await connectToMongo();
+    await otpCollections.updateOne(
+      { phone: formattedPhone },
+      {
+        $set: {
+          phone: formattedPhone,
+          otp: otp,
+          expiresAt: expiresAt,
+          createdAt: new Date(),
+          verified: false,
+        },
+      },
+      { upsert: true }
+    );
+
+    console.log(`Sending MimSMS OTP ${otp} to: ${formattedPhone}`);
+
+    // Call MimSMS API
+    const response = await axios.post("https://api.mimsms.com/api/V2/SMS", {
+      apiKey: apiKey,
+      userName: username,
+      senderName: senderName,
+      transactionType: "T",
+      mobileNumber: formattedPhone,
+      message: `Your FlyBook verification code is: ${otp}`
+    });
+
+    if (response.status === 200) {
+      return res.json({
+        success: true,
+        message: "OTP sent successfully via MimSMS",
+      });
+    } else {
+      console.error("MimSMS Response Error:", response.data);
+      return res.status(500).json({
+        success: false,
+        message: "Failed to send SMS via MimSMS API",
+      });
+    }
+  } catch (error) {
+    console.error("MimSMS send OTP error:", error);
+    res.status(500).json({
+      success: false,
+      message: error.response?.data?.message || error.message || "Failed to send SMS OTP",
+    });
+  }
+});
+
+// MimSMS Verify SMS OTP
+app.post("/api/otp/verify-sms", async (req, res) => {
+  try {
+    const { phone, code } = req.body;
+    if (!phone || !code) {
+      return res.status(400).json({ success: false, message: "Phone and code are required" });
+    }
+
+    let formattedPhone = phone.trim().replace(/^\+/, "");
+    if (!formattedPhone.startsWith("880")) {
+      if (formattedPhone.startsWith("01")) {
+        formattedPhone = "88" + formattedPhone;
+      }
+    }
+
+    console.log(`Verifying MimSMS OTP for ${formattedPhone}: ${code}`);
+
+    await connectToMongo();
+    const otpRecord = await otpCollections.findOne({
+      phone: formattedPhone,
+    });
+
+    if (!otpRecord) {
+      return res.status(404).json({
+        success: false,
+        message: "No verification code found. Please request a new code.",
+      });
+    }
+
+    // Check if OTP is expired
+    if (new Date() > new Date(otpRecord.expiresAt)) {
+      await otpCollections.deleteOne({ phone: formattedPhone });
+      return res.status(400).json({
+        success: false,
+        message: "Verification code has expired. Please request a new code.",
+      });
+    }
+
+    // Check if OTP matches
+    if (otpRecord.otp !== code.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid verification code. Please try again.",
+      });
+    }
+
+    // Mark as verified and generate JWT smsVerificationToken
+    await otpCollections.updateOne(
+      { phone: formattedPhone },
+      { $set: { verified: true, verifiedAt: new Date() } }
+    );
+
+    const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
+    const smsVerificationToken = jwt.sign(
+      { phone: formattedPhone, verified: true },
+      tokenSecret,
+      { expiresIn: "15m" }
+    );
+
+    return res.json({
+      success: true,
+      message: "OTP verified successfully",
+      smsVerificationToken,
+    });
+  } catch (error) {
+    console.error("MimSMS verify OTP error:", error);
+    res.status(500).json({
+      success: false,
+      message: error.message || "Failed to verify SMS OTP",
+    });
+  }
+});
+
 // User Registration Route
 app.post("/users/register", async (req, res) => {
   await connectToMongo();
   try {
-    const { name, email, number, password, userLocation, referrerUsername, firebaseToken } =
+    const { name, email, number, password, userLocation, referrerUsername, firebaseToken, smsVerificationToken } =
       req.body;
     console.log(userLocation);
 
-    // Verify phone via Firebase token if provided
-    if (firebaseToken) {
+    // Verify phone via Twilio token or Firebase token if provided
+    if (smsVerificationToken) {
+      try {
+        const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
+        const decoded = jwt.verify(smsVerificationToken, tokenSecret);
+        const verifiedPhone = decoded.phone;
+        if (!verifiedPhone) {
+          return res.status(400).send({
+            success: false,
+            message: "Token does not contain a verified phone number.",
+          });
+        }
+
+        // Normalize registration number and verifiedPhone for comparison
+        const normRegister = number.trim().replace(/^\+/, "");
+        const normVerified = verifiedPhone.trim().replace(/^\+/, "");
+
+        // Check if numbers match
+        const isMatch = normRegister === normVerified ||
+          (normRegister.startsWith("0") && normRegister.slice(1) === normVerified.slice(3)) ||
+          (normVerified.startsWith("880") && normVerified.slice(3) === normRegister.slice(1));
+
+        if (!isMatch) {
+          return res.status(400).send({
+            success: false,
+            message: "Phone number mismatch. Verification token does not match the provided number.",
+          });
+        }
+      } catch (tokenError) {
+        console.error("Twilio registration token verify failed:", tokenError);
+        return res.status(400).send({
+          success: false,
+          message: "Invalid phone verification token. Please verify your phone number again.",
+        });
+      }
+    } else if (firebaseToken) {
       try {
         const decodedToken = await admin.auth().verifyIdToken(firebaseToken);
         const verifiedPhone = decodedToken.phone_number; // Format: e.g. +8801712345678
@@ -4666,9 +4939,16 @@ app.post("/upload", async (req, res) => {
 
     // Validate required fields
     if (!bookName || !writerName || !category || !pdfUrl || !coverUrl) {
+      const missing = [];
+      if (!bookName) missing.push("bookName");
+      if (!writerName) missing.push("writerName");
+      if (!category) missing.push("category");
+      if (!pdfUrl) missing.push("pdfUrl");
+      if (!coverUrl) missing.push("coverUrl");
+      console.log("POST /upload validation failed. Missing fields:", missing, "Body:", req.body);
       return res.status(400).json({
         success: false,
-        message: "Missing required fields",
+        message: `Missing required fields: ${missing.join(", ")}`,
       });
     }
 
@@ -5530,6 +5810,70 @@ app.post("/api/user/reset-password-firebase", async (req, res) => {
     res.json({ success: true, message: "Password reset successful" });
   } catch (error) {
     console.error("Reset password firebase error:", error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Forgot Password - Reset with SMS token
+app.post("/api/user/reset-password-sms", async (req, res) => {
+  await connectToMongo();
+  try {
+    const { smsVerificationToken, newPassword } = req.body;
+
+    if (!smsVerificationToken || !newPassword) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Missing required fields" });
+    }
+
+    if (newPassword.length < 6) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Password must be at least 6 characters" });
+    }
+
+    // Verify SMS verification token
+    let verifiedPhone;
+    try {
+      const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
+      const decoded = jwt.verify(smsVerificationToken, tokenSecret);
+      verifiedPhone = decoded.phone; // Format: e.g. 8801712345678 or +8801712345678
+      if (!verifiedPhone) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Token does not contain a verified phone number" });
+      }
+    } catch (tokenError) {
+      console.error("SMS verify token validation failed:", tokenError);
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid verification token. Please verify your phone number again." });
+    }
+
+    // Search user by verifiedPhone (need to check standard formats)
+    let query = { number: verifiedPhone };
+    if (verifiedPhone.startsWith("880") || verifiedPhone.startsWith("+880")) {
+      const legacyFormat = "0" + verifiedPhone.replace(/^\+?880/, "");
+      const fullFormat = "+880" + verifiedPhone.replace(/^\+?880/, "");
+      const shortFormat = verifiedPhone.replace(/^\+?880/, "");
+      query = { $or: [{ number: verifiedPhone }, { number: legacyFormat }, { number: fullFormat }, { number: shortFormat }] };
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const result = await usersCollections.updateOne(
+      query,
+      { $set: { password: hashedPassword } },
+    );
+
+    if (result.matchedCount === 0) {
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
+    }
+
+    res.json({ success: true, message: "Password reset successful" });
+  } catch (error) {
+    console.error("Reset password SMS error:", error);
     res.status(500).json({ success: false, message: error.message });
   }
 });
@@ -8502,14 +8846,14 @@ app.get("/books/journey/:bookId", async (req, res) => {
     // Step 1: Creator of the book
     const startCoords = book.location?.coordinates || (creator?.userLocation?.coordinates) || [90.3742, 23.7461]; // Dhanmondi default fallback
     const startLocName = book.location?.locationName || "Dhanmondi, Dhaka";
-    
+
     // Normalize transfer date
     let rawStartDate = book.currentDate;
     if (book.currentDate && book.currentTime) {
       // e.g. "12/07/2026", "10:30:15 AM"
       rawStartDate = `${book.currentDate} ${book.currentTime}`;
     }
-    
+
     journey.push({
       step: 1,
       ownerName: creator?.name || book.owner || "Original Owner",
@@ -8541,7 +8885,7 @@ app.get("/books/journey/:bookId", async (req, res) => {
 
       const transCoords = trans.location?.coordinates || (receiver?.userLocation?.coordinates) || startCoords;
       const transLocName = trans.location?.locationName || "Dhaka";
-      
+
       let rawTransDate = trans.transDate;
       if (trans.transDate && trans.transTime) {
         rawTransDate = `${trans.transDate} ${trans.transTime}`;
@@ -8555,7 +8899,7 @@ app.get("/books/journey/:bookId", async (req, res) => {
         location: transLocName,
         coordinates: { lat: parseFloat(transCoords[1]), lng: parseFloat(transCoords[0]) },
         transferDate: parseToISODate(rawTransDate || trans.confirmedAt),
-        note: trans.conditionPhotos && trans.conditionPhotos.length > 0 
+        note: trans.conditionPhotos && trans.conditionPhotos.length > 0
           ? `${stepNum} নম্বর মালিক — বইটির ছবি আপলোড করে সফলভাবে গ্রহণ করা হয়েছে`
           : `${stepNum} নম্বর মালিক — সফলভাবে হস্তান্তর করা হয়েছে`,
       });
@@ -8638,7 +8982,7 @@ app.get("/books/defaulters", async (req, res) => {
             ownerName: book.owner || "",
             ownerId: book.userId || "",
             conditionPhotos: book.conditionPhotos || [],
-            
+
             // Defaulter user details
             defaulterId: borrower._id,
             defaulterName: borrower.name || book.requestName || "Unknown Borrower",
@@ -9013,14 +9357,14 @@ app.get("/books/onindo/user/:userId", async (req, res) => {
   }
   try {
     jwt.verify(token, JWT_SECRET);
-    
+
     const query = {
       $or: [
         { userId: userId },
         { userId: ObjectId.isValid(userId) ? new ObjectId(userId) : null }
       ].filter(Boolean)
     };
-    
+
     const books = await onindoBookCollections.find(query).toArray();
     res.send({ success: true, data: books });
   } catch (error) {
