@@ -4362,10 +4362,14 @@ app.post("/api/otp/send-sms", async (req, res) => {
       message: `Your FlyBook verification code is: ${otp}`
     });
 
+    console.log("MimSMS API Response Status:", response.status);
+    console.log("MimSMS API Response Data:", response.data);
+
     if (response.status === 200) {
       return res.json({
         success: true,
         message: "OTP sent successfully via MimSMS",
+        data: response.data
       });
     } else {
       console.error("MimSMS Response Error:", response.data);
