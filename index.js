@@ -219,6 +219,9 @@ const socialComplaintsCollection = client
 const conversationsCollection = client
   .db("flybook")
   .collection("conversations");
+const prescriptionsCollection = client
+  .db("flybook")
+  .collection("prescriptions");
 
 // (audio upload route is defined after audioUpload is initialized)
 
@@ -1498,6 +1501,7 @@ const proposalsCollection = db.collection("proposalsCollection");
 const locationsCollection = db.collection("locationsCollection");
 const shopsCollection = db.collection("shopsCollection");
 const shopProductsCollection = db.collection("shopProductsCollection");
+const shopPostsCollection = db.collection("shopPostsCollection");
 const reportCollections = db.collection("reportCollections");
 
 // Scheduled job to send return reminders
@@ -16098,6 +16102,117 @@ app.get(
   },
 );
 
+// --- Prescription Vault Endpoints ---
+
+// Get patient's own prescriptions
+app.get("/api/prescriptions", verifyTokenEarly, async (req, res) => {
+  try {
+    const userId = new ObjectId(req.user._id);
+    const prescriptions = await prescriptionsCollection
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json({ success: true, data: prescriptions });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Create/Upload a new prescription
+app.post("/api/prescriptions", verifyTokenEarly, async (req, res) => {
+  try {
+    const { title, description, doctorHospitalName, fileUrl, fileType, date } = req.body;
+    if (!fileUrl) {
+      return res.status(400).json({ success: false, message: "File URL is required" });
+    }
+    const userId = new ObjectId(req.user._id);
+    const prescription = {
+      userId,
+      title: title || "Untitled Prescription",
+      description: description || "",
+      doctorHospitalName: doctorHospitalName || "",
+      fileUrl,
+      fileType: fileType || "application/pdf",
+      date: date || new Date().toISOString().split("T")[0],
+      createdAt: new Date(),
+    };
+    const result = await prescriptionsCollection.insertOne(prescription);
+    res.json({ success: true, data: { ...prescription, _id: result.insertedId } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Delete a prescription
+app.delete("/api/prescriptions/:id", verifyTokenEarly, async (req, res) => {
+  try {
+    const userId = new ObjectId(req.user._id);
+    const prescriptionId = new ObjectId(req.params.id);
+    const result = await prescriptionsCollection.deleteOne({
+      _id: prescriptionId,
+      userId,
+    });
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ success: false, message: "Prescription not found or unauthorized" });
+    }
+    res.json({ success: true, message: "Prescription deleted successfully" });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Get prescriptions of a patient for authorized doctors
+app.get("/api/prescriptions/patient/:patientId", verifyTokenEarly, async (req, res) => {
+  try {
+    const callerUserId = new ObjectId(req.user._id);
+    const patientId = new ObjectId(req.params.patientId);
+
+    // 1. Verify caller is a professional
+    const professional = await socialProfessionalsCollection.findOne({
+      userId: callerUserId,
+    });
+
+    if (!professional) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only registered professionals can access patient records.",
+      });
+    }
+
+    // 2. Verify professional is a doctor
+    if (professional.type !== "doctor") {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only doctors can access patient medical records.",
+      });
+    }
+
+    // 3. Verify there is an active (approved) or completed (finished) appointment between this doctor and the patient
+    const appointment = await socialAppointmentsCollection.findOne({
+      professionalId: professional._id,
+      userId: patientId,
+      status: { $in: ["approved", "finished"] },
+    });
+
+    if (!appointment) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. You do not have an approved or finished appointment with this patient.",
+      });
+    }
+
+    // 4. Authorized: fetch prescriptions
+    const prescriptions = await prescriptionsCollection
+      .find({ userId: patientId })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({ success: true, data: prescriptions });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // Update professional profile (bio, clinic, degrees, etc.)
 app.patch(
   "/api/social-response/my-professional",
@@ -17560,6 +17675,124 @@ app.delete("/api/shops/:id", verifyToken, async (req, res) => {
     return res.json({ success: true, message: "Shop deleted successfully" });
   } catch (error) {
     console.error("DELETE /api/shops/:id error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Internal server error" });
+  }
+});
+
+// --- Shop Owner Posts Endpoints ---
+
+// Create a new post for a shop (Shop Owner or Admin)
+app.post("/api/shops/:id/posts", verifyToken, async (req, res) => {
+  try {
+    const shopId = new ObjectId(req.params.id);
+    const shop = await shopsCollection.findOne({ _id: shopId });
+
+    if (!shop) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Shop not found" });
+    }
+
+    // Verify ownership or admin role
+    const isOwner =
+      shop.submittedBy &&
+      shop.submittedBy.toString() === req.user._id.toString();
+    const isAdmin = req.user.role === "admin";
+
+    if (!isAdmin && !isOwner) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Unauthorized to add posts to this shop" });
+    }
+
+    const { content, images } = req.body;
+
+    if (!content && (!images || !Array.isArray(images) || images.length === 0)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Post content or images required" });
+    }
+
+    const postData = {
+      shopId,
+      userId: new ObjectId(req.user._id),
+      content: content || "",
+      images: Array.isArray(images) ? images : [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await shopPostsCollection.insertOne(postData);
+
+    return res.status(201).json({
+      success: true,
+      message: "Shop post created successfully",
+      data: { ...postData, _id: result.insertedId },
+    });
+  } catch (error) {
+    console.error("POST /api/shops/:id/posts error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Internal server error" });
+  }
+});
+
+// Get all posts for a shop
+app.get("/api/shops/:id/posts", async (req, res) => {
+  try {
+    const shopId = new ObjectId(req.params.id);
+    const posts = await shopPostsCollection
+      .find({ shopId })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    return res.json({ success: true, data: posts });
+  } catch (error) {
+    console.error("GET /api/shops/:id/posts error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Internal server error" });
+  }
+});
+
+// Delete a shop post
+app.delete("/api/shops/posts/:postId", verifyToken, async (req, res) => {
+  try {
+    const postId = new ObjectId(req.params.postId);
+    const post = await shopPostsCollection.findOne({ _id: postId });
+
+    if (!post) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Shop post not found" });
+    }
+
+    const shop = await shopsCollection.findOne({ _id: post.shopId });
+    if (!shop) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Shop not found" });
+    }
+
+    // Verify ownership or admin role
+    const isOwner =
+      shop.submittedBy &&
+      shop.submittedBy.toString() === req.user._id.toString();
+    const isAdmin = req.user.role === "admin";
+
+    if (!isAdmin && !isOwner) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Unauthorized to delete this post" });
+    }
+
+    await shopPostsCollection.deleteOne({ _id: postId });
+
+    return res.json({ success: true, message: "Post deleted successfully" });
+  } catch (error) {
+    console.error("DELETE /api/shops/posts/:postId error:", error);
     return res
       .status(500)
       .json({ success: false, message: "Internal server error" });
