@@ -164,18 +164,51 @@ setInterval(() => {
 }, 30000);
 
 /**
- * sendEmail - Uses SendGrid HTTP API (port 443) to bypass Render's SMTP blocking.
- * Render blocks all SMTP ports (25, 465, 587). Only HTTP API works reliably.
+ * sendEmail - Uses Resend HTTP API (port 443) with fallback to SendGrid.
  * @param {string} to - Recipient email
  * @param {string} subject - Email subject
  * @param {string} html - HTML body
  * @param {string} fromName - Sender display name
  */
 const sendEmail = async ({ to, subject, html, fromName = "FlyBook" }) => {
+  const resendKey = process.env.RESEND_API_KEY;
+  if (resendKey) {
+    try {
+      // Primary sender address (Update to onboarding@resend.dev if domain not yet verified in Resend dashboard)
+      const senderEmail = process.env.RESEND_FROM_EMAIL || "hello@flybook.com.bd";
+      const response = await axios.post(
+        "https://api.resend.com/emails",
+        {
+          from: `${fromName} <${senderEmail}>`,
+          to: [to],
+          subject: subject,
+          html: html,
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${resendKey}`,
+            "Content-Type": "application/json",
+          },
+          timeout: 15000,
+        }
+      );
+      console.log(`✅ Email sent to ${to} via Resend API (${response?.data?.id})`);
+      return { success: true, id: response?.data?.id };
+    } catch (error) {
+      const errMsg =
+        error?.response?.data?.message ||
+        error?.response?.data?.name ||
+        error?.message ||
+        "Failed to send email via Resend";
+      console.error(`⚠️ Resend API Error: ${errMsg}`, error?.response?.data || "");
+    }
+  }
+
+  // Fallback to SendGrid if RESEND is not set or fails
   const sgKey = process.env.SENDGRID_API_KEY;
   if (!sgKey) {
     throw new Error(
-      "SENDGRID_API_KEY is not set. Please add it to your environment variables.",
+      "No valid email provider (RESEND_API_KEY or SENDGRID_API_KEY) configured.",
     );
   }
   try {
@@ -1454,7 +1487,8 @@ if (!process.env.DB_USER || !process.env.DB_PASS) {
 // FlyWallet Point to Taka conversion rate
 const COIN_TO_TAKA_RATE = 1; // 1 point = 1 Taka
 const channelsCollection = db.collection("Channels");
-const channelessagesCollection = db.collection("channelMessages");
+const channelMessagesCollection = db.collection("channelMessages");
+const channelessagesCollection = channelMessagesCollection;
 const coursesCollection = db.collection("coursesCollection");
 const sellerCollections = db.collection("sellerCollections");
 const productsCollection = db.collection("productsCollection");
@@ -4297,9 +4331,17 @@ app.post("/users/verify-otp", async (req, res) => {
       { $set: { verified: true, verifiedAt: new Date() } },
     );
 
+    const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
+    const emailVerificationToken = jwt.sign(
+      { email: email.toLowerCase().trim(), verified: true },
+      tokenSecret,
+      { expiresIn: "15m" }
+    );
+
     res.status(200).json({
       success: true,
       message: "Email verified successfully",
+      emailVerificationToken,
     });
   } catch (error) {
     console.error("Error verifying OTP:", error);
@@ -4468,12 +4510,37 @@ app.post("/api/otp/verify-sms", async (req, res) => {
 app.post("/users/register", async (req, res) => {
   await connectToMongo();
   try {
-    const { name, email, number, password, userLocation, referrerUsername, firebaseToken, smsVerificationToken } =
+    const { name, email, number, password, userLocation, referrerUsername, firebaseToken, smsVerificationToken, emailVerificationToken } =
       req.body;
     console.log(userLocation);
 
-    // Verify phone via Twilio token or Firebase token if provided
-    if (smsVerificationToken) {
+    // Verify phone/email via verification token if provided
+    if (emailVerificationToken) {
+      try {
+        const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
+        const decoded = jwt.verify(emailVerificationToken, tokenSecret);
+        const verifiedEmail = decoded.email;
+        if (!verifiedEmail) {
+          return res.status(400).send({
+            success: false,
+            message: "Token does not contain a verified email address.",
+          });
+        }
+
+        if (email.toLowerCase().trim() !== verifiedEmail.toLowerCase().trim()) {
+          return res.status(400).send({
+            success: false,
+            message: "Email mismatch. Verification token does not match the provided email.",
+          });
+        }
+      } catch (tokenError) {
+        console.error("Email registration token verify failed:", tokenError);
+        return res.status(400).send({
+          success: false,
+          message: "Invalid email verification token. Please verify your email again.",
+        });
+      }
+    } else if (smsVerificationToken) {
       try {
         const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
         const decoded = jwt.verify(smsVerificationToken, tokenSecret);
@@ -5882,6 +5949,61 @@ app.post("/api/user/reset-password-sms", async (req, res) => {
     res.json({ success: true, message: "Password reset successful" });
   } catch (error) {
     console.error("Reset password SMS error:", error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Forgot Password - Reset with Email verification token
+app.post("/api/user/reset-password-email", async (req, res) => {
+  await connectToMongo();
+  try {
+    const { emailVerificationToken, newPassword } = req.body;
+
+    if (!emailVerificationToken || !newPassword) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Missing required fields" });
+    }
+
+    if (newPassword.length < 6) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Password must be at least 6 characters" });
+    }
+
+    // Verify Email verification token
+    let verifiedEmail;
+    try {
+      const tokenSecret = process.env.ACCESS_TOKEN_SECRET || "fallback_secret";
+      const decoded = jwt.verify(emailVerificationToken, tokenSecret);
+      verifiedEmail = decoded.email;
+      if (!verifiedEmail) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Token does not contain a verified email address" });
+      }
+    } catch (tokenError) {
+      console.error("Email verify token validation failed:", tokenError);
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid verification token. Please verify your email again." });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const result = await usersCollections.updateOne(
+      { email: verifiedEmail.toLowerCase().trim() },
+      { $set: { password: hashedPassword } },
+    );
+
+    if (result.matchedCount === 0) {
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
+    }
+
+    res.json({ success: true, message: "Password reset successful" });
+  } catch (error) {
+    console.error("Reset password Email error:", error);
     res.status(500).json({ success: false, message: error.message });
   }
 });
@@ -8935,71 +9057,97 @@ app.get("/books/journey/:bookId", async (req, res) => {
 
 app.get("/books/defaulters", async (req, res) => {
   try {
+    const now = new Date();
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // Find books that are currently successfully transferred
-    const activeBooks = await bookCollections.find({
-      transfer: "success",
-      transferTo: { $ne: null, $ne: "" },
-      transferredAt: { $exists: true }
-    }).toArray();
-
+    const collectionsToSearch = [bookCollections, onindoBookCollections];
     const defaulters = [];
 
-    for (const book of activeBooks) {
-      if (!book.transferredAt) continue;
+    for (const col of collectionsToSearch) {
+      const activeBooks = await col
+        .find({
+          $or: [
+            { transfer: "success" },
+            { transfer: "transfer" },
+            { status: "borrowed" },
+          ],
+          transferredAt: { $exists: true, $ne: null },
+        })
+        .toArray();
 
-      let returnDays = 7; // default fallback
-      if (book.returnTime) {
-        const match = book.returnTime.match(/(\d+)/);
-        if (match) {
-          returnDays = parseInt(match[1], 10);
+      for (const book of activeBooks) {
+        if (!book.transferredAt) continue;
+
+        // Determine borrower ID (stored in transferTo or requestBy or borrowerId or receiveId)
+        const borrowerId =
+          book.transferTo || book.requestBy || book.borrowerId || book.receiveId;
+        if (!borrowerId) continue;
+
+        let returnDays = 7; // default fallback
+        if (book.returnTime) {
+          const match = String(book.returnTime).match(/(\d+)/);
+          if (match) {
+            returnDays = parseInt(match[1], 10);
+          }
         }
-      }
 
-      const transferredDate = new Date(book.transferredAt);
-      const dueDate = new Date(transferredDate);
-      dueDate.setDate(dueDate.getDate() + returnDays);
-      dueDate.setHours(0, 0, 0, 0);
+        const transferredDate = new Date(book.transferredAt);
+        let dueDate = new Date(transferredDate);
 
-      // If due date is strictly before today (overdue)
-      if (dueDate.getTime() < today.getTime()) {
-        const borrowerId = book.transferTo;
-        let borrower = null;
-        if (ObjectId.isValid(borrowerId)) {
-          borrower = await usersCollections.findOne({ _id: new ObjectId(borrowerId) });
-        }
-        if (!borrower) {
-          borrower = await usersCollections.findOne({ _id: borrowerId });
+        if (book.dueDate) {
+          dueDate = new Date(book.dueDate);
+        } else if (book.returnDate) {
+          dueDate = new Date(book.returnDate);
+        } else {
+          dueDate.setDate(dueDate.getDate() + returnDays);
         }
 
-        if (borrower) {
-          // Calculate how many days overdue
-          const msDiff = today.getTime() - dueDate.getTime();
-          const daysOverdue = Math.round(msDiff / (1000 * 60 * 60 * 24));
+        // Overdue condition: if due date/time is past
+        const isOverdue =
+          dueDate.getTime() <= now.getTime() ||
+          dueDate.getTime() < today.getTime();
 
-          defaulters.push({
-            bookId: book._id,
-            bookName: book.bookName,
-            writer: book.writer,
-            imageUrl: book.imageUrl,
-            transferredAt: book.transferredAt,
-            dueDate: dueDate,
-            daysOverdue: daysOverdue,
-            ownerName: book.owner || "",
-            ownerId: book.userId || "",
-            conditionPhotos: book.conditionPhotos || [],
+        if (isOverdue) {
+          let borrower = null;
+          if (ObjectId.isValid(borrowerId)) {
+            borrower = await usersCollections.findOne({
+              _id: new ObjectId(borrowerId),
+            });
+          }
+          if (!borrower) {
+            borrower = await usersCollections.findOne({ _id: borrowerId });
+          }
 
-            // Defaulter user details
-            defaulterId: borrower._id,
-            defaulterName: borrower.name || book.requestName || "Unknown Borrower",
-            defaulterPhone: borrower.number || "",
-            // Use the face photo from verification (on the book)
-            faceVerificationUrl: book.requestFaceUrl || borrower.profileImage || "",
-            // Last location of the borrower
-            location: borrower.userLocation || null,
-          });
+          if (borrower) {
+            const msDiff = now.getTime() - dueDate.getTime();
+            const daysOverdue = Math.max(
+              1,
+              Math.round(msDiff / (1000 * 60 * 60 * 24)),
+            );
+
+            defaulters.push({
+              bookId: book._id,
+              bookName: book.bookName,
+              writer: book.writer || "",
+              imageUrl: book.imageUrl || book.image || "",
+              transferredAt: book.transferredAt,
+              dueDate: dueDate,
+              daysOverdue: daysOverdue,
+              ownerName: book.owner || "",
+              ownerId: book.userId || "",
+              conditionPhotos: book.conditionPhotos || [],
+
+              // Defaulter user details
+              defaulterId: borrower._id,
+              defaulterName:
+                borrower.name || book.requestName || "Unknown Borrower",
+              defaulterPhone: borrower.number || borrower.phone || "",
+              faceVerificationUrl:
+                book.requestFaceUrl || borrower.profileImage || "",
+              location: borrower.userLocation || book.location || null,
+            });
+          }
         }
       }
     }
@@ -9007,7 +9155,9 @@ app.get("/books/defaulters", async (req, res) => {
     res.status(200).json({ success: true, data: defaulters });
   } catch (error) {
     console.error("Error fetching defaulters:", error);
-    res.status(500).json({ success: false, error: "An error occurred while fetching defaulters." });
+    res
+      .status(500)
+      .json({ success: false, error: "An error occurred while fetching defaulters." });
   }
 });
 
@@ -12125,16 +12275,85 @@ app.get("/api/channels/:channelId", async (req, res) => {
   }
 });
 
+// POST /api/channels/:channelId/join - Join Channel
+app.post("/api/channels/:channelId/join", async (req, res) => {
+  const { channelId } = req.params;
+  const { userId } = req.body;
+
+  if (!userId || !channelId) {
+    return res.status(400).json({ error: "Missing userId or channelId." });
+  }
+
+  try {
+    const result = await channelsCollection.updateOne(
+      { _id: new ObjectId(channelId) },
+      { $addToSet: { members: userId } },
+    );
+
+    res.status(200).json({ success: true, message: "Joined channel successfully." });
+  } catch (error) {
+    console.error("Error joining channel:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// POST /api/channels/:channelId/leave - Leave Channel
+app.post("/api/channels/:channelId/leave", async (req, res) => {
+  const { channelId } = req.params;
+  const { userId } = req.body;
+
+  if (!userId || !channelId) {
+    return res.status(400).json({ error: "Missing userId or channelId." });
+  }
+
+  try {
+    await channelsCollection.updateOne(
+      { _id: new ObjectId(channelId) },
+      { $pull: { members: userId } },
+    );
+
+    res.status(200).json({ success: true, message: "Left channel successfully." });
+  } catch (error) {
+    console.error("Error leaving channel:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// POST /api/channels/:channelId/messages - Post Channel Message
 app.post("/api/channels/:channelId/messages", async (req, res) => {
   const { channelId } = req.params;
-  const { text, fileUrl, fileType, fileName, senderId, senderName, senderProfileImage, timestamp } =
-    req.body;
+  const {
+    text,
+    fileUrl,
+    fileType,
+    fileName,
+    senderId,
+    senderName,
+    senderProfileImage,
+    timestamp,
+    broadcastToFeed,
+  } = req.body;
 
   if (!senderId || !channelId) {
     return res.status(400).json({ error: "Missing senderId or channelId." });
   }
 
   try {
+    const channel = await channelsCollection.findOne({
+      _id: new ObjectId(channelId),
+    });
+
+    if (!channel) {
+      return res.status(404).json({ error: "Channel not found." });
+    }
+
+    // Permission Check: If channel restricts posting to admins only
+    if (channel.onlyAdminPost && String(channel.creator) !== String(senderId)) {
+      return res
+        .status(403)
+        .json({ error: "Only the channel creator/admin can post messages." });
+    }
+
     const now = timestamp ? new Date(timestamp) : new Date();
 
     const newMessage = {
@@ -12148,16 +12367,15 @@ app.post("/api/channels/:channelId/messages", async (req, res) => {
       timestamp: now,
     };
 
-    const result = await channelessagesCollection.insertOne(newMessage);
+    const result = await channelMessagesCollection.insertOne(newMessage);
 
     if (!result.insertedId) {
       throw new Error("Message insert failed");
     }
 
-    // Fetch channel details for cross-posting
-    const channel = await channelsCollection.findOne({ _id: new ObjectId(channelId) });
+    const createdMsgObj = { _id: result.insertedId, ...newMessage };
 
-    // Update channel's lastMessage and lastMessageAt for ranking
+    // Update channel's lastMessage and lastMessageAt
     await channelsCollection.updateOne(
       { _id: new ObjectId(channelId) },
       {
@@ -12166,19 +12384,19 @@ app.post("/api/channels/:channelId/messages", async (req, res) => {
           lastMessageAt: now,
           updatedAt: now,
         },
-      }
+      },
     );
 
-    // Cross-post to opinionCollections if there is text or media
-    if (channel && (text || fileUrl)) {
+    // Optional Cross-post to opinionCollections (only when explicitly requested)
+    if (broadcastToFeed === true && (text || fileUrl)) {
       const opinionPost = {
         userId: new ObjectId(senderId),
         userName: senderName || "Unknown",
         userProfileImage: senderProfileImage || null,
         description: text || "",
-        image: (fileType && fileType.startsWith("image")) ? fileUrl : null,
-        video: (fileType && fileType.startsWith("video")) ? fileUrl : null,
-        pdf: (fileType && fileType === "pdf") ? fileUrl : null,
+        image: fileType && fileType.startsWith("image") ? fileUrl : null,
+        video: fileType && fileType.startsWith("video") ? fileUrl : null,
+        pdf: fileType && fileType === "pdf" ? fileUrl : null,
         likes: 0,
         likedBy: [],
         comments: [],
@@ -12193,22 +12411,28 @@ app.post("/api/channels/:channelId/messages", async (req, res) => {
       await opinionCollections.insertOne(opinionPost);
     }
 
-    res
-      .status(201)
-      .json({ message: { _id: result.insertedId, ...newMessage } });
+    // Real-Time Socket Broadcast to room channel_<channelId>
+    if (global.io) {
+      global.io.to(`channel_${channelId}`).emit("channel:new_message", createdMsgObj);
+    }
+
+    res.status(201).json({ message: createdMsgObj });
   } catch (err) {
     console.error("Error saving message:", err);
     res.status(500).json({ error: "Internal server error" });
   }
 });
 
+// GET /api/channels/:channelId/messages - Fetch Messages
 app.get("/api/channels/:channelId/messages", async (req, res) => {
   const { channelId } = req.params;
-  console.log(channelId);
+  const limit = parseInt(req.query.limit, 10) || 100;
+
   try {
-    const messages = await channelessagesCollection
+    const messages = await channelMessagesCollection
       .find({ channelId: new ObjectId(channelId) })
       .sort({ timestamp: 1 }) // sort by timestamp ascending
+      .limit(limit)
       .toArray();
 
     res.status(200).json({ messages });
@@ -12231,7 +12455,7 @@ app.put("/api/channels/:channelId/messages/:messageId", async (req, res) => {
   }
 
   try {
-    const result = await channelessagesCollection.updateOne(
+    const result = await channelMessagesCollection.updateOne(
       { _id: new ObjectId(messageId), channelId: new ObjectId(channelId) },
       {
         $set: {
@@ -12243,7 +12467,7 @@ app.put("/api/channels/:channelId/messages/:messageId", async (req, res) => {
     );
 
     if (result.modifiedCount === 1) {
-      const updatedMessage = await channelessagesCollection.findOne({
+      const updatedMessage = await channelMessagesCollection.findOne({
         _id: new ObjectId(messageId),
       });
       res.status(200).json(updatedMessage);
@@ -12264,7 +12488,7 @@ app.get("/api/channels/:channelId/messages/:messageId", async (req, res) => {
   }
 
   try {
-    const message = await channelessagesCollection.findOne({
+    const message = await channelMessagesCollection.findOne({
       _id: new ObjectId(messageId),
       channelId: new ObjectId(channelId),
     });
@@ -12288,7 +12512,7 @@ app.delete("/api/channels/:channelId/messages/:messageId", async (req, res) => {
   }
 
   try {
-    const result = await channelessagesCollection.deleteOne({
+    const result = await channelMessagesCollection.deleteOne({
       _id: new ObjectId(messageId),
       channelId: new ObjectId(channelId),
     });
@@ -16350,6 +16574,21 @@ global.io = io;
 app.set("io", io);
 
 io.on("connection", (socket) => {
+  // Join / Leave Channel Rooms
+  socket.on("joinChannel", (channelId) => {
+    if (channelId) {
+      socket.join(`channel_${channelId}`);
+      console.log(`📡 Socket ${socket.id} joined room channel_${channelId}`);
+    }
+  });
+
+  socket.on("leaveChannel", (channelId) => {
+    if (channelId) {
+      socket.leave(`channel_${channelId}`);
+      console.log(`🔌 Socket ${socket.id} left room channel_${channelId}`);
+    }
+  });
+
   // ইউজারকে রুমে যোগ করা
   socket.on("joinRoom", (userId) => {
     const roomId = [userId].sort().join("-");
