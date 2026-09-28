@@ -16573,6 +16573,14 @@ global.io = io;
 
 app.set("io", io);
 
+// --- Initialize My Hospital Module ---
+try {
+  const { initMyHospitalModule } = require("./modules/myHospital");
+  initMyHospitalModule(app, io, db, sendPushNotification, verifyTokenEarly);
+} catch (hospModErr) {
+  console.error("❌ Failed to initialize MyHospital Module:", hospModErr);
+}
+
 io.on("connection", (socket) => {
   // Join / Leave Channel Rooms
   socket.on("joinChannel", (channelId) => {
