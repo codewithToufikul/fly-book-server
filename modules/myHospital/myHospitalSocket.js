@@ -25,6 +25,21 @@ function setupHospitalSocketHandlers(io, db, sendPushNotification) {
       }
     });
 
+    // 3b. Hospital Management Portal joins their dedicated hospital room
+    socket.on("hospital:join_portal", ({ hospitalId }) => {
+      if (hospitalId) {
+        const roomName = `hospital_portal_${hospitalId}`;
+        socket.join(roomName);
+        console.log(`🏥 [Hospital Socket] Portal joined room: ${roomName}`);
+      }
+    });
+
+    socket.on("hospital:leave_portal", ({ hospitalId }) => {
+      if (hospitalId) {
+        socket.leave(`hospital_portal_${hospitalId}`);
+      }
+    });
+
     // 4. Real-time message sending over Socket
     socket.on("hospital:send_message", async (data, callback) => {
       try {
@@ -87,6 +102,28 @@ function setupHospitalSocketHandlers(io, db, sendPushNotification) {
           conversationId: convObjId,
           message: msgObj,
         });
+
+        // 🔔 Push notification: Admin → User only
+        if (senderRole === "admin" && sendPushNotification) {
+          try {
+            const conversation = await hospitalConversationsCol.findOne({ _id: convObjId });
+            if (conversation && conversation.userId) {
+              sendPushNotification(
+                conversation.userId.toString(),
+                "🏥 Hospital Support Desk",
+                text.length > 100 ? text.substring(0, 97) + "..." : text,
+                {
+                  type: "hospital_message",
+                  conversationId: conversationId.toString(),
+                  screen: "SocialResponse",
+                  hospitalTab: "consultation",
+                }
+              ).catch((err) => console.error("[MyHospital] Push (message) error:", err));
+            }
+          } catch (e) {
+            console.error("[MyHospital] Failed to send message push:", e.message);
+          }
+        }
 
         if (callback) callback({ success: true, message: msgObj });
       } catch (err) {
@@ -165,6 +202,30 @@ function setupHospitalSocketHandlers(io, db, sendPushNotification) {
           conversationId: convObjId,
           message: suggestionMessage,
         });
+
+        // 🔔 Push notification: Doctor Suggestion to User
+        if (sendPushNotification) {
+          try {
+            const conversation = await hospitalConversationsCol.findOne({ _id: convObjId });
+            if (conversation && conversation.userId) {
+              sendPushNotification(
+                conversation.userId.toString(),
+                "🩺 Doctor Recommendation Ready!",
+                `${doctor.name} at ${hospital.name} — ${hospital.defaultDiscountPercent || 15}% FlyBook Discount`,
+                {
+                  type: "hospital_suggestion",
+                  conversationId: conversationId.toString(),
+                  screen: "SocialResponse",
+                  hospitalTab: "consultation",
+                  doctorName: doctor.name,
+                  hospitalName: hospital.name,
+                }
+              ).catch((err) => console.error("[MyHospital] Push (suggestion) error:", err));
+            }
+          } catch (e) {
+            console.error("[MyHospital] Failed to send suggestion push:", e.message);
+          }
+        }
 
         if (callback) callback({ success: true, message: suggestionMessage });
       } catch (err) {

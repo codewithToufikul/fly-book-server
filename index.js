@@ -90,17 +90,19 @@ const corsOptions = {
       "https://www.flybook.com.bd",
       "https://flybook-f23c5.web.app",
       "http://localhost:5173",
+      "http://localhost:5174",
       "http://localhost:3000",
+      "http://localhost:3001",
     ];
 
     if (
       allowedOrigins.indexOf(origin) !== -1 ||
+      origin.startsWith("http://localhost:") ||
+      origin.startsWith("http://127.0.0.1:") ||
       origin.endsWith(".onrender.com")
     ) {
       callback(null, true);
     } else {
-      // In production, you might want to be more restrictive,
-      // but for now we allow the request and let the header be set
       callback(null, true);
     }
   },
@@ -16561,6 +16563,7 @@ const io = new Server(server, {
       "https://flybook.com.bd",
       "https://flybook-f23c5.web.app",
       "http://localhost:5173",
+      "http://localhost:5174",
     ],
     methods: ["GET", "POST"],
     credentials: true,

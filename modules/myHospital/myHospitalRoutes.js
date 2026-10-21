@@ -599,20 +599,32 @@ function createHospitalRoutes(db, io, sendPushNotification, verifyTokenEarly) {
           ticket: ticketPayload,
           message: ticketMessage,
         });
+
+        // 🏥 Broadcast to Hospital Management Portal
+        if (hospitalId) {
+          io.to(`hospital_portal_${hospitalId.toString()}`).emit("hospital:incoming_ticket", {
+            ticket: ticketPayload,
+            message: `New Patient Ticket #${ticketNumber} issued for Dr. ${doctorName}`,
+            timestamp: new Date(),
+          });
+        }
       }
 
-      // Send Push Notification
+      // 🔔 Send Push Notification to User — Ticket Ready
       try {
         sendPushNotification(
           userId.toString(),
-          "🏥 Hospital Appointment Confirmed!",
-          `Your appointment ticket (${ticketNumber}) for ${doctorName} at ${hospitalName} is ready.`,
+          "🎉 Your Appointment Ticket is Ready!",
+          `Ticket ${ticketNumber} for ${doctorName} at ${hospitalName} — ${discountPercent}% FlyBook Discount applied!`,
           {
-            type: "HOSPITAL_TICKET",
+            type: "hospital_ticket",
             ticketId: ticketPayload._id.toString(),
+            ticketNumber,
             pdfUrl: relativeUrl,
+            screen: "SocialResponse",
+            hospitalTab: "tickets",
           }
-        );
+        ).catch((err) => console.warn("[MyHospital] FCM (ticket) error:", err));
       } catch (fcmErr) {
         console.warn("[MyHospital] FCM Notification error:", fcmErr);
       }
@@ -647,6 +659,30 @@ function createHospitalRoutes(db, io, sendPushNotification, verifyTokenEarly) {
         conversationId: req.params.id,
         status,
       });
+
+      // 🔔 Push Notification to User on status change (completed / closed)
+      if (status === "completed" || status === "closed") {
+        try {
+          const conversation = await hospitalConversationsCol.findOne({ _id: convId });
+          if (conversation && conversation.userId) {
+            const statusLabel = status === "completed" ? "Completed ✅" : "Closed 🔒";
+            sendPushNotification(
+              conversation.userId.toString(),
+              `🏥 Hospital Session ${statusLabel}`,
+              "Your hospital support session has been closed. Start a new request anytime from My Hospital.",
+              {
+                type: "hospital_status_change",
+                conversationId: req.params.id,
+                status,
+                screen: "SocialResponse",
+                hospitalTab: "consultation",
+              }
+            ).catch((err) => console.warn("[MyHospital] Push (status) error:", err));
+          }
+        } catch (e) {
+          console.error("[MyHospital] Status push notification error:", e.message);
+        }
+      }
 
       res.json({ success: true, message: `Status updated to ${status}` });
     } catch (error) {
