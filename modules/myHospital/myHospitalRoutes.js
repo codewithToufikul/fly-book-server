@@ -132,14 +132,35 @@ function createHospitalRoutes(db, io, sendPushNotification, verifyTokenEarly) {
     }
   }
 
-  seedDefaultData();
+  // Defer seeding — wait until MongoDB client is fully connected
+  // setImmediate is too early; use a short retry loop instead
+  function trySeedWithRetry(attemptsLeft = 5, delayMs = 2000) {
+    setTimeout(async () => {
+      try {
+        await seedDefaultData();
+      } catch (err) {
+        if (
+          err?.name === "MongoNotConnectedError" &&
+          attemptsLeft > 1
+        ) {
+          console.warn(
+            `[MyHospital] MongoDB not ready yet, retrying seed in ${delayMs}ms (${attemptsLeft - 1} attempts left)...`
+          );
+          trySeedWithRetry(attemptsLeft - 1, delayMs);
+        } else {
+          console.error("[MyHospital] Seed failed permanently:", err);
+        }
+      }
+    }, delayMs);
+  }
+  trySeedWithRetry();
 
   // ==========================================
   // 1. PUBLIC / USER GET HOSPITALS & DOCTORS
   // ==========================================
   router.get("/hospitals-and-doctors", async (req, res) => {
     try {
-      const hospitals = await hospitalsCol.find({ isActive: true }).toArray();
+      const hospitals = await hospitalsCol.find({ isActive: true, status: "approved" }).toArray();
       const doctors = await hospitalDoctorsCol.find({ isAvailable: true }).toArray();
       res.json({
         success: true,
@@ -511,15 +532,58 @@ function createHospitalRoutes(db, io, sendPushNotification, verifyTokenEarly) {
       const randNum = Math.floor(10000 + Math.random() * 90000);
       const ticketNumber = `FB-HOSP-${year}-${randNum}`;
 
+      // Fetch patient username & hospital code/ID for the ticket
+      let patientUsername = req.body.patientUsername || req.body.userName || "";
+      if (!patientUsername && ObjectId.isValid(userId)) {
+        const patientDoc = await usersCol.findOne(
+          { _id: new ObjectId(userId) },
+          { projection: { userName: 1, username: 1, name: 1 } }
+        );
+        patientUsername = patientDoc?.userName || patientDoc?.username || patientDoc?.name || "";
+      }
+
+      let resolvedHospitalId = hospitalId && ObjectId.isValid(hospitalId) ? new ObjectId(hospitalId) : null;
+      let hospitalCode = req.body.hospitalCode || "";
+      if (resolvedHospitalId) {
+        const hospDoc = await hospitalsCol.findOne(
+          { _id: resolvedHospitalId },
+          { projection: { code: 1, name: 1 } }
+        );
+        hospitalCode = hospDoc?.code || "";
+        if (!hospitalCode && hospDoc?.name) {
+          // Generate short code from name: e.g. "Dhaka Central Hospital" → "DHAKA-CTR"
+          const words = hospDoc.name.trim().split(/\s+/);
+          hospitalCode = words.map((w) => w.substring(0, 4).toUpperCase()).join("-").substring(0, 15);
+        }
+        if (!hospitalCode) hospitalCode = "HOSP-" + String(resolvedHospitalId).substring(0, 6).toUpperCase();
+      } else if (hospitalName) {
+        const hospDoc = await hospitalsCol.findOne(
+          { name: { $regex: new RegExp("^" + hospitalName.trim() + "$", "i") } },
+          { projection: { _id: 1, code: 1 } }
+        );
+        if (hospDoc) {
+          resolvedHospitalId = hospDoc._id;
+          hospitalCode = hospDoc.code || "";
+        }
+        if (!hospitalCode && hospitalName) {
+          // Generate short code from provided hospital name
+          const words = hospitalName.trim().split(/\s+/);
+          hospitalCode = words.map((w) => w.substring(0, 4).toUpperCase()).join("-").substring(0, 15);
+        }
+      }
+      const hospitalDisplayId = hospitalCode || (hospitalName ? hospitalName.substring(0, 15).toUpperCase() : "N/A");
+
       const ticketPayload = {
         ticketNumber,
         conversationId: conversationId && ObjectId.isValid(conversationId) ? new ObjectId(conversationId) : null,
         userId: new ObjectId(userId),
+        patientUsername: patientUsername || "N/A",
         patientName,
         patientPhone,
         patientAge,
         patientGender,
-        hospitalId: hospitalId && ObjectId.isValid(hospitalId) ? new ObjectId(hospitalId) : null,
+        hospitalId: resolvedHospitalId,
+        hospitalDisplayId,
         hospitalName,
         hospitalAddress: hospitalAddress || "Partner Hospital Center",
         doctorId: doctorId && ObjectId.isValid(doctorId) ? new ObjectId(doctorId) : null,

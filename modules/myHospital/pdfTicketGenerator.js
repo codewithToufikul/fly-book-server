@@ -126,7 +126,7 @@ async function generateHospitalTicketPDF(ticketData, uploadDir) {
         .fillColor(grayText)
         .font("Helvetica")
         .fontSize(9)
-        .text("User / Member ID:", 320, 210)
+        .text("Username:", 320, 210)
         .text("Service Category:", 320, 230)
         .text("Coins Applied:", 320, 250);
 
@@ -134,7 +134,7 @@ async function generateHospitalTicketPDF(ticketData, uploadDir) {
         .fillColor(secondaryColor)
         .font("Helvetica-Bold")
         .fontSize(10)
-        .text(String(ticketData.userId || "N/A"), 415, 210)
+        .text(ticketData.patientUsername || ticketData.userName || "N/A", 415, 210)
         .text(ticketData.serviceType || "Doctor Consultation", 415, 230)
         .text(`${ticketData.coinsUsed || 0} Coins (FlyWallet)`, 415, 250);
 
@@ -153,7 +153,7 @@ async function generateHospitalTicketPDF(ticketData, uploadDir) {
         .font("Helvetica")
         .fontSize(9)
         .text("Hospital Name:", 55, 330)
-        .text("Hospital Address:", 55, 350)
+        .text("Hospital ID:", 55, 350)
         .text("Doctor Name:", 55, 375)
         .text("Specialty & Degrees:", 55, 395);
 
@@ -164,7 +164,7 @@ async function generateHospitalTicketPDF(ticketData, uploadDir) {
         .text(ticketData.hospitalName || "Partner Hospital", 150, 330)
         .font("Helvetica")
         .fontSize(9)
-        .text(ticketData.hospitalAddress || "Dhaka, Bangladesh", 150, 350, { width: 390 })
+        .text(ticketData.hospitalDisplayId || String(ticketData.hospitalId || "N/A"), 150, 350, { width: 200 })
         .font("Helvetica-Bold")
         .fontSize(10)
         .text(ticketData.doctorName || "General Specialist", 150, 375)

@@ -13063,6 +13063,15 @@ app.post("/orders/create", async (req, res) => {
         .json({ success: false, message: "No items in order" });
     }
 
+    // Advance Delivery Charge Rule: If coins are used, standard COD is disabled
+    if (coinsUsed > 0 && paymentMethod === "COD") {
+      return res.status(400).json({
+        success: false,
+        error: "When using FlyWallet coins, advance delivery charge must be paid online via EPS payment gateway.",
+        requiresAdvanceDelivery: true,
+      });
+    }
+
     // Recalculate and validate maximum coins allowed based on each product's stored percentage
     let maxCoinsAllowed = 0;
     try {
@@ -16045,6 +16054,21 @@ app.post("/api/social-response/book", verifyTokenEarly, async (req, res) => {
       }
     }
 
+    // Slot conflict check: same doctor, same date+time cannot have another pending/approved booking
+    const slotConflict = await socialAppointmentsCollection.findOne({
+      professionalId: new ObjectId(professionalId),
+      date: date,
+      time: time,
+      status: { $in: ["pending", "approved"] },
+    });
+    if (slotConflict) {
+      return res.status(400).json({
+        success: false,
+        message: `এই সময়ে (${date} ${time}) ইতিমধ্যে একটি অ্যাপয়েন্টমেন্ট বুক হয়ে আছে। অনুগ্রহ করে ভিন্ন সময় বা তারিখ বেছে নিন।`,
+        slotTaken: true,
+      });
+    }
+
     const appointment = {
       professionalId: new ObjectId(professionalId),
       userId: new ObjectId(req.user._id),
@@ -16582,6 +16606,14 @@ try {
   initMyHospitalModule(app, io, db, sendPushNotification, verifyTokenEarly);
 } catch (hospModErr) {
   console.error("❌ Failed to initialize MyHospital Module:", hospModErr);
+}
+
+// --- Initialize EPS Payment Module ---
+try {
+  const { initEpsPaymentModule } = require("./modules/epsPayment");
+  initEpsPaymentModule(app, io, db, sendPushNotification, verifyTokenEarly);
+} catch (epsModErr) {
+  console.error("❌ Failed to initialize EPS Payment Module:", epsModErr);
 }
 
 io.on("connection", (socket) => {

@@ -98,7 +98,7 @@ function createHospitalPortalRoutes(db, io) {
           : ["General Medicine", "Cardiology", "Emergency"],
         defaultDiscountPercent: Number(defaultDiscountPercent) || 15,
         licenseNumber: licenseNumber || "",
-        status: "approved", // auto-approve for seamless onboarding
+        status: "pending", // requires FlyBook admin approval before portal access
         isActive: true,
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -117,23 +117,23 @@ function createHospitalPortalRoutes(db, io) {
         hospitalId = result.insertedId;
       }
 
-      const token = jwt.sign(
-        {
-          hospitalId: hospitalId.toString(),
-          name: hospitalDoc.name,
-          email: normalizedEmail,
-          code: hospitalDoc.code,
-        },
-        JWT_SECRET,
-        { expiresIn: "60d" }
-      );
-
       delete hospitalDoc.passwordHash;
+
+      // Notify FlyBook Admins via Socket.IO
+      try {
+        io.to("hospital_admin_desk").emit("hospital:new_registration", {
+          hospital: { _id: hospitalId, ...hospitalDoc },
+          message: `নতুন হাসপাতাল নিবন্ধিত হয়েছে: ${hospitalDoc.name} (অনুমোদন পেন্ডিং)`,
+          timestamp: new Date(),
+        });
+      } catch (e) {
+        console.error("[Hospital Portal] Failed to emit new_registration socket:", e);
+      }
 
       res.status(201).json({
         success: true,
-        message: "Hospital account registered successfully!",
-        token,
+        requiresApproval: true,
+        message: "হাসপাতাল সফলভাবে নিবন্ধিত হয়েছে! FlyBook Admin কর্তৃক অনুমোদন সম্পন্ন হলে আপনি ড্যাশবোর্ডে প্রবেশ করতে পারবেন।",
         hospital: { _id: hospitalId, ...hospitalDoc },
       });
     } catch (err) {
@@ -216,6 +216,22 @@ function createHospitalPortalRoutes(db, io) {
         return res.status(401).json({
           success: false,
           message: "Invalid credentials. Password does not match.",
+        });
+      }
+
+      if (hospital.status === "pending") {
+        return res.status(403).json({
+          success: false,
+          status: "pending",
+          message: "আপনার হাসপাতাল অ্যাকাউন্টটি পর্যালোচনার জন্য প্রক্রিয়াধীন রয়েছে (Pending Approval)। FlyBook Admin অনুমোদন দেওয়ার পর আপনি লগইন করতে পারবেন।",
+        });
+      }
+
+      if (hospital.status === "rejected") {
+        return res.status(403).json({
+          success: false,
+          status: "rejected",
+          message: "আপনার হাসপাতাল অ্যাকাউন্টের আবেদনটি বাতিল (Rejected) করা হয়েছে। সহায়তার জন্য FlyBook সাপোর্ট টিমের সাথে যোগাযোগ করুন।",
         });
       }
 
@@ -415,8 +431,13 @@ function createHospitalPortalRoutes(db, io) {
         $or: [
           { ticketNumber: cleanCode },
           { ticketNumber: cleanCode.toUpperCase() },
+          { ticketNumber: { $regex: new RegExp(cleanCode, "i") } },
         ],
       };
+
+      if (ObjectId.isValid(cleanCode)) {
+        query.$or.push({ _id: new ObjectId(cleanCode) });
+      }
 
       if (ObjectId.isValid(cleanCode)) {
         query.$or.push({ _id: new ObjectId(cleanCode) });
@@ -674,6 +695,82 @@ function createHospitalPortalRoutes(db, io) {
       res.json({
         success: true,
         message: "Hospital profile updated successfully!",
+        hospital: result.value,
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // ==========================================
+  // 12. ADMIN APPROVAL & MANAGEMENT ENDPOINTS
+  // ==========================================
+  // List hospitals with optional status filter (e.g. pending, approved, rejected, all)
+  router.get("/admin/hospitals", async (req, res) => {
+    try {
+      const { status } = req.query;
+      const query = {};
+      if (status && status !== "all") {
+        query.status = status;
+      }
+
+      const hospitals = await hospitalsCol
+        .find(query, { projection: { passwordHash: 0 } })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.json({ success: true, hospitals });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // Approve or Reject a Hospital
+  router.patch("/admin/hospitals/:id/status", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status, remarks } = req.body; // status: "approved" | "rejected" | "suspended"
+
+      if (!["approved", "rejected", "suspended", "pending"].includes(status)) {
+        return res.status(400).json({ success: false, message: "Invalid status" });
+      }
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: "Invalid hospital ID" });
+      }
+
+      const updateData = {
+        status,
+        updatedAt: new Date(),
+        ...(status === "approved" ? { isActive: true, approvedAt: new Date() } : {}),
+        ...(status === "rejected" ? { isActive: false, rejectedAt: new Date() } : {}),
+        ...(remarks ? { adminRemarks: remarks } : {}),
+      };
+
+      const result = await hospitalsCol.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: updateData },
+        { returnDocument: "after", projection: { passwordHash: 0 } }
+      );
+
+      if (!result.value) {
+        return res.status(404).json({ success: false, message: "Hospital not found" });
+      }
+
+      // Notify hospital portal or admins via socket
+      try {
+        io.emit("hospital:status_changed", {
+          hospitalId: id,
+          status,
+          hospital: result.value,
+        });
+      } catch (e) {
+        console.error("Socket emit failed:", e);
+      }
+
+      res.json({
+        success: true,
+        message: `হাসপাতালের স্ট্যাটাস পরিবর্তন করে '${status}' করা হয়েছে।`,
         hospital: result.value,
       });
     } catch (err) {
