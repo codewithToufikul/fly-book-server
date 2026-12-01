@@ -125,6 +125,17 @@ function createEpsRoutes(db, io, verifyTokenEarly) {
       const customerCity = shippingInfo?.city || "Dhaka";
       const customerPostcode = shippingInfo?.postalCode || "1200";
 
+      const clientIp = (
+        req.headers["cf-connecting-ip"] ||
+        req.headers["x-forwarded-for"] ||
+        req.ip ||
+        "127.0.0.1"
+      )
+        .toString()
+        .split(",")[0]
+        .trim()
+        .replace(/^::ffff:/, "");
+
       const initResponse = await epsService.initializePayment({
         merchantTransactionId,
         customerOrderId,
@@ -138,7 +149,7 @@ function createEpsRoutes(db, io, verifyTokenEarly) {
         successUrl,
         failUrl,
         cancelUrl,
-        ipAddress: req.ip || req.headers["x-forwarded-for"] || "127.0.0.1",
+        ipAddress: clientIp || "127.0.0.1",
         productName:
           paymentType === "ADVANCE_DELIVERY"
             ? "FlyBook Advance Delivery Charge"

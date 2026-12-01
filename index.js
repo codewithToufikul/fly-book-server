@@ -61,6 +61,7 @@ try {
 } catch (_) { }
 
 const app = express();
+app.set("trust proxy", 1);
 app.use("/public", express.static(publicDir));
 const port = process.env.PORT || 3000;
 

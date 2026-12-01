@@ -163,15 +163,34 @@ class EPSService {
             ],
     };
 
-    try {
-      const response = await axios.post(endpoint, payload, {
+    const sendInitializeRequest = async (authToken) => {
+      return axios.post(endpoint, payload, {
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${authToken}`,
           "x-hash": xHash,
         },
+        maxRedirects: 0,
         timeout: 20000,
       });
+    };
+
+    try {
+      let response;
+      try {
+        response = await sendInitializeRequest(token);
+      } catch (firstErr) {
+        const status = firstErr.response?.status;
+        if (status === 401 || status === 302) {
+          // Clear stale/rejected token and retry once with a fresh token
+          this.cachedToken = null;
+          this.tokenExpiry = null;
+          const freshToken = await this.getToken();
+          response = await sendInitializeRequest(freshToken);
+        } else {
+          throw firstErr;
+        }
+      }
 
       const data = response.data;
       if (data && (data.RedirectURL || data.redirectURL)) {
@@ -187,10 +206,18 @@ class EPSService {
         data?.ErrorMessage || data?.errorMessage || "EPS Initialize did not return a RedirectURL"
       );
     } catch (error) {
+      const status = error.response?.status;
       console.error(
         "❌ [EPS Service] InitializePayment Error:",
+        status,
+        error.response?.headers?.location || "",
         error.response?.data || error.message
       );
+      if (status === 302 || status === 401) {
+        throw new Error(
+          `EPS authorization rejected (${status}). Check VPS .env EPS credentials or EPS server IP whitelist.`
+        );
+      }
       throw new Error(
         error.response?.data?.ErrorMessage ||
           error.response?.data?.message ||
